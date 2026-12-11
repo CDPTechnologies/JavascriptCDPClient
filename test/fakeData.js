@@ -545,17 +545,14 @@ function createReauthResponse(resultCode, resultText) {
 
 /**
  * Create an event response Container
- * @param {number} nodeId - Node ID
- * @param {Array} events - Array of event objects
+ * @param {number} nodeId - Node ID the events are sent to
+ * @param {Array} events - Array of {id, sender, code, status, timestamp, data}, in the order to send them
  * @returns {Uint8Array} Encoded Container message
  */
 function createEventResponse(nodeId, events = []) {
   const container = protocol.Container.create({
     messageType: ContainerType.eEventResponse,
-    eventResponse: [{
-      nodeId,
-      event: events
-    }]
+    eventResponse: events.map(event => ({ nodeId: [nodeId], ...event }))
   });
 
   return protocol.Container.encode(container).finish();

@@ -758,6 +758,13 @@ node.subscribeToEvents(eventConsumer, timestampFrom)
     | Event.data        | string                      | Optional: name + value pairs                                                                                              |
     +-------------------+-----------------------------+---------------------------------------------------------------------------------------------------------------------------+
 
+    An alarm event also carries Event.ackHandlerNodeName, the sender's child node to set to acknowledge the alarm, and
+    Event.ackHandlerParamDataNames, the names in Event.data whose values to post to it.
+
+    Each listener gets every event once, in the order the server sent them; the server's repeat of its last event to a
+    quiet subscription is dropped. A listener given timestampFrom gets the history from that time once, also when
+    another listener of the node subscribes later and the server replays its history again.
+
 - Example
 
     .. code:: javascript
