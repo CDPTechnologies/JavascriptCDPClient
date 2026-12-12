@@ -464,8 +464,182 @@ studio.internal = (function(proto) {
   const MAX_RECONNECT_DELAY_MS = 30000;
   const INITIAL_RECONNECT_DELAY_MS = 1000;
   const INACTIVITY_RESEND_INTERVAL_S = 120;
-  const EVENT_HISTORY_WAIT_NS = 120e9; // 120s — accept old events during this window after subscribe
-  const EVENT_DEDUP_WINDOW_NS = 30e9;  // 30s — trim entries older than this after history wait
+  const EVENT_ID_MASK = 0x0fffffff; // CDP numbers events from 1 up to this, then from 1 again
+  /** How long after an event subscription request the server's history replay may arrive, in milliseconds. */
+  const EVENT_REPLAY_WINDOW_MS = 10000;
+  /** How long the replay window stays open after an event that came from the replay, in milliseconds. */
+  const EVENT_REPLAY_WINDOW_AFTER_REPLAYED_EVENT_MS = 5000;
+
+  /**
+   * Returns the upper 32 bits of a uint64 as protobufjs decodes it: a Long, or a number where Long is not available.
+   * A missing value counts as 0, as protobufjs decodes an absent field.
+   */
+  function uint64High(value) {
+    if (value === undefined || value === null)
+      return 0;
+    return typeof value === 'number' ? Math.floor(value / 4294967296) : value.high >>> 0;
+  }
+
+  /** Returns the lower 32 bits of a uint64 as protobufjs decodes it, unsigned; see uint64High(). */
+  function uint64Low(value) {
+    if (value === undefined || value === null)
+      return 0;
+    return typeof value === 'number' ? value >>> 0 : value.low >>> 0;
+  }
+
+  /**
+   * Compares two uint64 values as protobufjs decodes them: a Long, or a number where Long is not available.
+   * Returns a negative number, zero or a positive number. Exact for Long, so nanosecond timestamps keep their
+   * resolution.
+   */
+  function compareUint64(a, b) {
+    return (uint64High(a) - uint64High(b)) || (uint64Low(a) - uint64Low(b));
+  }
+
+  /** Returns the handle of an event's sender: the upper half of the event id. */
+  function senderHandle(id) {
+    return uint64High(id);
+  }
+
+  /** Returns the number of an event: the lower half of the event id, of which EVENT_ID_MASK is used. */
+  function eventNumber(id) {
+    return uint64Low(id) & EVENT_ID_MASK;
+  }
+
+  /**
+   * Tells where an event lies relative to the last event passed on from its sender.
+   *
+   * Keeps one entry per sender, a sender handle and a sender name: an application numbers all its events from one
+   * counter, and alarms forwarded by one node, such as from OPC UA, share its handle but have names of their own.
+   * @constructor
+   */
+  function EventDuplicateChecker() {
+    /** By sender handle, then by sender name: {lastEventNumber, newestTimestamp} of the events passed on. */
+    this.notifiedSenders = new Map();
+  }
+
+  /** Where an event lies relative to the last event passed on from its sender: see place(). */
+  EventDuplicateChecker.Place = Object.freeze({
+    New: 'New', // not passed on yet: pass it on
+    Behind: 'Behind', // passed on already, as a replayed or resent event is
+    FarAhead: 'FarAhead' // further ahead than FOLLOWING_NUMBER_RANGE, with a timestamp no newer
+  });
+
+  /**
+   * How far ahead of the last event of its sender, in event numbers, an event with a timestamp no newer still follows
+   * it. A forwarded event, such as from OPC UA, can carry an older source time than the event of its sender before
+   * it, and the reprises of an acknowledged alarm keep the time of its Set. The range holds about a million events,
+   * many times more than an application reports in one 15 s reprise interval.
+   */
+  EventDuplicateChecker.FOLLOWING_NUMBER_RANGE = 1 << 20;
+
+  EventDuplicateChecker.prototype.findSender = function(event) {
+    var sendersWithHandle = this.notifiedSenders.get(senderHandle(event.id));
+    return sendersWithHandle ? sendersWithHandle.get(event.sender) : undefined;
+  };
+
+  /**
+   * Returns where the event lies relative to the last event passed on from its sender, as a value of
+   * EventDuplicateChecker.Place.
+   *
+   * An application numbers its events, reprises included, from one counter in the order it reports them, and the
+   * server sends the events of a sender in that order, its history before its live events. Numbers are compared modulo
+   * their range, as they wrap. An event is New if its sender is unknown, its timestamp is newer than every event passed
+   * on from its sender, or its number follows the last one by at most FOLLOWING_NUMBER_RANGE: a reprise and a
+   * forwarded event can keep an older time, but follow the last event closely. Otherwise the event is Behind if it has
+   * the last number, or one more than half the range ahead, which lies behind, as a replayed or resent event does. The
+   * rest is FarAhead: either sent before the last one, with more than half the range of events between them, or sent
+   * long after it, such as an alarm's Clear many days after its Set that keeps the Set's time. The number cannot tell
+   * which.
+   */
+  EventDuplicateChecker.prototype.place = function(event) {
+    var Place = EventDuplicateChecker.Place;
+    var sender = this.findSender(event);
+    if (!sender || compareUint64(event.timestamp, sender.newestTimestamp) > 0)
+      return Place.New;
+    var ahead = (eventNumber(event.id) - sender.lastEventNumber) & EVENT_ID_MASK;
+    if (ahead === 0 || ahead > (EVENT_ID_MASK >>> 1))
+      return Place.Behind;
+    return ahead <= EventDuplicateChecker.FOLLOWING_NUMBER_RANGE ? Place.New : Place.FarAhead;
+  };
+
+  /** Makes the event the last event passed on from its sender. */
+  EventDuplicateChecker.prototype.notified = function(event) {
+    var handle = senderHandle(event.id);
+    var sendersWithHandle = this.notifiedSenders.get(handle);
+    if (!sendersWithHandle) {
+      sendersWithHandle = new Map();
+      this.notifiedSenders.set(handle, sendersWithHandle);
+    }
+    var sender = sendersWithHandle.get(event.sender);
+    if (!sender)
+      sendersWithHandle.set(event.sender, { lastEventNumber: eventNumber(event.id), newestTimestamp: event.timestamp });
+    else {
+      sender.lastEventNumber = eventNumber(event.id);
+      if (compareUint64(event.timestamp, sender.newestTimestamp) > 0)
+        sender.newestTimestamp = event.timestamp;
+    }
+  };
+
+  obj.EventDuplicateChecker = EventDuplicateChecker;
+  obj.EVENT_REPLAY_WINDOW_MS = EVENT_REPLAY_WINDOW_MS;
+  obj.EVENT_REPLAY_WINDOW_AFTER_REPLAYED_EVENT_MS = EVENT_REPLAY_WINDOW_AFTER_REPLAYED_EVENT_MS;
+
+  /** Returns true for the empty event with which the server confirms an event subscription request. */
+  function isEmptyEvent(event) {
+    return compareUint64(event.id, 0) === 0 && !event.sender && compareUint64(event.timestamp, 0) === 0
+      && !(event.data && event.data.length);
+  }
+
+  function areStringListsEqual(a, b) {
+    a = a || [];
+    b = b || [];
+    if (a.length !== b.length)
+      return false;
+    for (var i = 0; i < a.length; i++)
+      if (a[i] !== b[i])
+        return false;
+    return true;
+  }
+
+  function areEventDataEqual(a, b) {
+    a = a || [];
+    b = b || [];
+    if (a.length !== b.length)
+      return false;
+    for (var i = 0; i < a.length; i++)
+      if ((a[i].name || '') !== (b[i].name || '') || (a[i].value || '') !== (b[i].value || ''))
+        return false;
+    return true;
+  }
+
+  /** Returns true if the events are equal in every field. An absent field counts as its default, as in protobufjs. */
+  function areEventsEqual(a, b) {
+    return compareUint64(a.id, b.id) === 0 && (a.sender || '') === (b.sender || '')
+      && (a.code || 0) === (b.code || 0) && (a.status || 0) === (b.status || 0)
+      && compareUint64(a.timestamp, b.timestamp) === 0 && areEventDataEqual(a.data, b.data)
+      && (a.ackHandlerNodeName || '') === (b.ackHandlerNodeName || '')
+      && areStringListsEqual(a.ackHandlerParamDataNames, b.ackHandlerParamDataNames);
+  }
+
+  /** Returns a copy of the event that a listener changing the event it got does not change. */
+  function copyEvent(event) {
+    return {
+      id: event.id,
+      sender: event.sender,
+      code: event.code,
+      status: event.status,
+      timestamp: event.timestamp,
+      data: (event.data || []).map(function(d) { return { name: d.name, value: d.value }; }),
+      ackHandlerNodeName: event.ackHandlerNodeName,
+      ackHandlerParamDataNames: (event.ackHandlerParamDataNames || []).slice()
+    };
+  }
+
+  /** Returns the local time in milliseconds, from a monotonic clock where there is one. */
+  function localTimeMs() {
+    return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  }
 
   // Helper to remove first matching item from array (shared by AppNode and SystemNode)
   function removeFirst(array, predicate) {
@@ -490,6 +664,18 @@ studio.internal = (function(proto) {
     var hasActiveValueSubscription = false; // track if we've sent a getter request to server
     var lastServerTimestamp = null; // for value dedup after reconnect
     var lastEventTimestamp = 0; // track last received event timestamp for reconnect resume
+    var localTime = localTimeMs;
+    var eventSenders = new EventDuplicateChecker(); // the senders of the events new to the node
+    var eventReplayExpectedUntil = 0; // local time in ms, see expectEventReplay()
+    var lastEventSubscriptionNumber = 0; // counts the event listeners added, a listener subscribing again included
+    /*
+     * The last event the server sent for the node's own subscription, which its inactivity resend repeats unchanged.
+     * An event the server sent for another node subscription of the connection lists that node first and does not
+     * change it, so it can be older than the last event the listeners got. A new event can then match its id and
+     * timestamp after the application's event counter wrapped, but differs in another field.
+     */
+    var lastEventSentForNode = {};
+    var self = this;
 
     this.path = function() {
       var path = "";
@@ -566,14 +752,13 @@ studio.internal = (function(proto) {
       id = protoInfo.nodeId;
       // Keep lastServerTimestamp across reconnect — filters the server's
       // cached last-known-value replay (which has the original timestamp).
-      // Per-listener recentEvents preserved across reconnect — the server
-      // replays from lastEventTimestamp (inclusive), and preserving each
-      // listener's cache prevents boundary events from being duplicated.
+      // The server replays events from lastEventTimestamp (inclusive): the
+      // replay window lets only the events new to the node through.
       this.async._makeGetterRequest();
       for (var i = 0; i < eventSubscriptions.length; i++) {
         // Resume from last received event timestamp (not original startingFrom) to avoid duplicates
         var resumeFrom = lastEventTimestamp > 0 ? lastEventTimestamp : eventSubscriptions[i].startingFrom;
-        app.makeEventRequest(id, resumeFrom, false);
+        sendEventSubscribeRequest(resumeFrom, eventSubscriptions[i].subscriptionNumber);
       }
     };
 
@@ -633,46 +818,152 @@ studio.internal = (function(proto) {
       }
     };
 
-    this.receiveEvent = function (event) {
-      // Per-listener event dedup — each subscriber has independent dedup state.
-      var hasId = event.id !== undefined;
-      var ts = event.timestamp !== undefined ? Number(event.timestamp) : undefined;
-      var eventKey = hasId ? String(event.id) : null;
-      var nowNs = hasId ? Date.now() * 1e6 : 0;
-      if (ts !== undefined && ts > lastEventTimestamp) lastEventTimestamp = ts;
-      for (var i = 0; i < eventSubscriptions.length; i++) {
-        var sub = eventSubscriptions[i];
-        if (hasId && ts !== undefined) {
-          var isPastHistoryWait = nowNs > sub.dedupStartNs + EVENT_HISTORY_WAIT_NS;
-          // Reject events older than lowest tracked timestamp after history wait.
-          // When Map is empty (lowestTs 0), any event passes (nothing to compare against).
-          var lowestTs = sub.recentEvents.size > 0 ? sub.lowestTs : 0;
-          if (ts < lowestTs && isPastHistoryWait) continue;
-          // Exact (eventId, timestamp) duplicate check using composite key.
-          // Composite key allows multiple timestamps per eventId (recurring alarms).
-          var compositeKey = eventKey + ':' + event.timestamp;
-          if (sub.recentEvents.has(compositeKey)) continue;
-          sub.recentEvents.set(compositeKey, ts);
-          if (sub.recentEvents.size === 1 || ts < sub.lowestTs) sub.lowestTs = ts;
-          // Trim expired entries after history wait. At high event rates, the adaptive
-          // threshold (trimAt) amortizes the O(n) scan. At low rates (below threshold),
-          // check if the oldest entry has expired to keep the dedup window accurate.
-          if (isPastHistoryWait) {
-            var cutoff = ts - EVENT_DEDUP_WINDOW_NS;
-            if (sub.recentEvents.size > sub.trimAt
-                || (sub.recentEvents.size <= sub.trimAt && sub.lowestTs > 0 && sub.lowestTs < cutoff)) {
-              sub.lowestTs = 0;
-              sub.recentEvents.forEach(function(storedTs, key) {
-                if (storedTs < cutoff) sub.recentEvents.delete(key);
-                else if (sub.lowestTs === 0 || storedTs < sub.lowestTs) sub.lowestTs = storedTs;
-              });
-              sub.trimAt = Math.max(100, sub.recentEvents.size * 2);
+    /**
+     * Passes the event on to the event listeners. isSentForNode is true when the server sent it for the node's own
+     * subscription, rather than for another node subscription of the connection.
+     *
+     * The server sends each event once, the events of a sender in the order its application reported them, and
+     * repeats the last event it sent for the node's subscription when that has been quiet for the inactivity resend
+     * interval. So every event but such a repeat goes to every listener.
+     *
+     * An event subscription request with a starting time makes the server send its history, to every listener of the
+     * node. While that replay may arrive and can repeat an event to a listener, a listener that asked for history, and
+     * whose request the server has not confirmed before, gets each event that is new to it. The other listeners get
+     * each event that is new to the node: see EventDuplicateChecker.prototype.place().
+     *
+     * A replay that arrives after its window goes to every listener as live events do. If another request has opened
+     * a new window by then, a listener whose history has ended gets only the events that are new to the node.
+     */
+    this.receiveEvent = function (event, isSentForNode) {
+      var isResent = areEventsEqual(event, lastEventSentForNode); // the server resends it to a quiet subscription
+      var sentForNode = isSentForNode && !isResent ? copyEvent(event) : null; // before a listener can change it
+      if (!isEmptyEvent(event)) {
+        var ts = event.timestamp !== undefined ? Number(event.timestamp) : undefined;
+        if (ts !== undefined && ts > lastEventTimestamp) lastEventTimestamp = ts;
+        var now = localTime();
+        if (isEventReplayExpected(now))
+          receiveEventInReplay(event, now, isResent);
+        else {
+          endHistoryOfConfirmedListeners(); // frees their sender entries before the next window would
+          if (!isResent) {
+            eventSenders.notified(event);
+            for (var i = 0; i < eventSubscriptions.length; i++) {
+              var sub = eventSubscriptions[i];
+              if (sub.historyChecker)
+                sub.historyChecker.notified(event);
+              sub.callback(event);
             }
           }
         }
-        sub.callback(event);
       }
+      if (sentForNode)
+        lastEventSentForNode = sentForNode;
     };
+
+    /**
+     * Passes on an event of a replay window. An event behind the node's last one from its sender is replayed, and
+     * keeps the window open, unless it isResent, as the server's inactivity resend repeats the last event it sent.
+     */
+    function receiveEventInReplay(event, now, isResent) {
+      var Place = EventDuplicateChecker.Place;
+      var placeForNode = eventSenders.place(event);
+      var isNewToNode = placeForNode === Place.New;
+      if (isNewToNode)
+        eventSenders.notified(event);
+      else if (!isResent && placeForNode === Place.Behind)
+        eventReplayExpectedUntil = Math.max(eventReplayExpectedUntil, now + EVENT_REPLAY_WINDOW_AFTER_REPLAYED_EVENT_MS);
+      for (var i = 0; i < eventSubscriptions.length; i++) {
+        var sub = eventSubscriptions[i];
+        var history = sub.historyChecker;
+        if (history) {
+          if (compareUint64(event.timestamp, sub.startingFrom) >= 0 && history.place(event) === Place.New) {
+            history.notified(event);
+            sub.callback(event);
+          }
+        } else if (isNewToNode)
+          sub.callback(event);
+      }
+    }
+
+    function isEventReplayExpected(now) {
+      return now < eventReplayExpectedUntil;
+    }
+
+    function endHistoryOfConfirmedListeners() {
+      for (var i = 0; i < eventSubscriptions.length; i++)
+        if (eventSubscriptions[i].historyChecker && eventSubscriptions[i].isRequestConfirmed)
+          eventSubscriptions[i].historyChecker = null;
+    }
+
+    /**
+     * Opens the event replay window, when an event subscription request with a starting time is sent. This client
+     * sends no request ids, so the server confirms no request, and the request counts as confirmed when sent. The
+     * server then sends its history to every listener of the node. The history can repeat an event that a listener
+     * got live, even for the first listener: an event that comes while the server collects the history can be sent
+     * both in the history and live. A new window first ends the history of the listeners whose request the server
+     * confirmed, as a quiet node may have received no event since the last window closed.
+     */
+    this.expectEventReplay = function() {
+      var now = localTime();
+      if (!isEventReplayExpected(now))
+        endHistoryOfConfirmedListeners();
+      eventReplayExpectedUntil = Math.max(eventReplayExpectedUntil, now + EVENT_REPLAY_WINDOW_MS);
+    };
+
+    /**
+     * Lets the listener of subscription number subscriptionNumber know that the server confirmed the event
+     * subscription request made for it, after expectEventReplay() opened the window. That listener stops receiving
+     * history when the window closes, or at its first event when no window is open. Until then, the events it gets
+     * outside the window are new to it in a later replay.
+     */
+    this.confirmEventReplay = function(subscriptionNumber) {
+      for (var i = 0; i < eventSubscriptions.length; i++)
+        if (eventSubscriptions[i].subscriptionNumber === subscriptionNumber)
+          eventSubscriptions[i].isRequestConfirmed = true;
+    };
+
+    /** Counts the event listeners added to the node, a listener subscribing again included. */
+    this.lastEventSubscriptionNumber = function() {
+      return lastEventSubscriptionNumber;
+    };
+
+    /** Makes the node read the local time, in milliseconds, from localTimeFunction, such as a test clock. */
+    this.setLocalTimeFunction = function(localTimeFunction) {
+      localTime = localTimeFunction;
+    };
+
+    /**
+     * Adds the event listener, or updates it if it subscribes again. A listener that asks for history, with a
+     * startingFrom time, gets it from the replay once: see receiveEvent(). Its request opens the event replay window
+     * when it is sent.
+     */
+    this.addEventListener = function(eventConsumer, startingFrom) {
+      var hasHistory = startingFrom !== undefined && startingFrom !== null;
+      var subscription = {
+        callback: eventConsumer,
+        startingFrom: hasHistory ? startingFrom : undefined,
+        subscriptionNumber: ++lastEventSubscriptionNumber,
+        isRequestConfirmed: false, // the server confirmed the event subscription request made for this subscription
+        historyChecker: hasHistory ? new EventDuplicateChecker() : null // until the window after the confirmation closes
+      };
+      var existing = eventSubscriptions.findIndex(function(s) { return s.callback === eventConsumer; });
+      if (existing >= 0)
+        eventSubscriptions[existing] = subscription;
+      else
+        eventSubscriptions.push(subscription);
+    };
+
+    /**
+     * Sends an event subscription request made for subscription number subscriptionNumber, with a startingFrom time
+     * if it asks for history. This client sends no request ids, so the server confirms no request, and the request
+     * counts as confirmed when sent.
+     */
+    function sendEventSubscribeRequest(startingFrom, subscriptionNumber) {
+      if (startingFrom !== undefined && startingFrom !== null)
+        self.expectEventReplay();
+      app.makeEventRequest(id, startingFrom, false);
+      self.confirmEventReplay(subscriptionNumber);
+    }
 
     this.async = {};
 
@@ -732,27 +1023,8 @@ studio.internal = (function(proto) {
     };
 
     this.async.subscribeToEvents = function(eventConsumer, startingFrom) {
-      var existing = null;
-      for (var si = 0; si < eventSubscriptions.length; si++) {
-        if (eventSubscriptions[si].callback === eventConsumer) { existing = eventSubscriptions[si]; break; }
-      }
-      if (existing) {
-        existing.startingFrom = startingFrom;
-        existing.recentEvents = new Map();
-        existing.lowestTs = 0;
-        existing.trimAt = 100;
-        existing.dedupStartNs = Date.now() * 1e6;
-      } else {
-        eventSubscriptions.push({
-          callback: eventConsumer,
-          startingFrom: startingFrom,
-          recentEvents: new Map(),
-          lowestTs: 0,
-          trimAt: 100,
-          dedupStartNs: Date.now() * 1e6
-        });
-      }
-      app.makeEventRequest(id, startingFrom, false);
+      self.addEventListener(eventConsumer, startingFrom);
+      sendEventSubscribeRequest(startingFrom, lastEventSubscriptionNumber);
     };
 
     this.async.unsubscribeFromEvents = function(eventConsumer) {
@@ -2167,9 +2439,12 @@ studio.internal = (function(proto) {
               code: variantValue.code,
               status: variantValue.status,
               timestamp: variantValue.timestamp,
-              data: variantValue.data
+              data: variantValue.data,
+              ackHandlerNodeName: variantValue.ackHandlerNodeName,
+              ackHandlerParamDataNames: variantValue.ackHandlerParamDataNames
             };
-            node.receiveEvent(event);
+            // the server lists the node it sent the event for first, then the other nodes of the connection
+            node.receiveEvent(event, j === 0);
           }
         }
       }
@@ -2504,7 +2779,8 @@ studio.api = (function(internal) {
      * Subscribe to events on this node.
      *
      * @param {eventConsumer} eventConsumer
-     * @param {startingFrom} If > 0, past events starting from this timestamp (in UTC nanotime) are re-forwarded.
+     * @param {startingFrom} If given, past events from this timestamp (in UTC nanotime, 0 for all) are passed on once.
+     *   If not, only the events from the moment of subscription are.
      */
     this.subscribeToEvents = function(eventConsumer, startingFrom) {
       node.async.subscribeToEvents(eventConsumer, startingFrom);
