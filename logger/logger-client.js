@@ -23,6 +23,10 @@ const Container = root.DBMessaging.Protobuf.Container;
 const CDPValueType = root.ICD.Protobuf.CDPValueType;
 const EventQuery = root.DBMessaging.Protobuf.EventQuery;
 
+// the fields of a VariantValue that can hold a logged value, one per value type
+const VALUE_FIELDS = ['dValue', 'fValue', 'ui64Value', 'i64Value', 'uiValue', 'iValue', 'usValue',
+                      'sValue', 'ucValue', 'cValue', 'bValue', 'strValue'];
+
 
 /**
  * A client for interacting with a CDP Logger or LogServer via WebSocket.
@@ -64,9 +68,6 @@ class Client {
     this.storedPromises = {};
     this.nameToId = {};
     this.idToName = {};
-
-    // Mapping for signal types (in case we need to interpret values).
-    this.nameToType = {};
 
     // Time-diff related
     this.timeDiff = 0;
@@ -766,10 +767,9 @@ class Client {
   _createValue(signalNames, minValues, maxValues, lastValues) {
     const value = {};
     for (let i = 0; i < signalNames.length; i++) {
-      const signalType = this.nameToType[signalNames[i]] || CDPValueType.eDOUBLE;
       if (minValues.length === 0 || maxValues.length === 0) {
         // Server does not send min and max when they are equal to last
-        const last = this._valueFromVariant(lastValues[i], signalType);
+        const last = this._valueFromVariant(lastValues[i]);
         value[signalNames[i]] = {
           min: last,
           max: last,
@@ -777,45 +777,24 @@ class Client {
         };
       } else {
         value[signalNames[i]] = {
-          min: this._valueFromVariant(minValues[i], signalType),
-          max: this._valueFromVariant(maxValues[i], signalType),
-          last: this._valueFromVariant(lastValues[i], signalType)
+          min: this._valueFromVariant(minValues[i]),
+          max: this._valueFromVariant(maxValues[i]),
+          last: this._valueFromVariant(lastValues[i])
         };
       }
     }
     return value;
   }
 
-  _valueFromVariant(variant, type) {
+  // The value in a variant, from the field it was logged in, or null when the variant holds no
+  // value. The field is not chosen by the node's type, as a node's type can change: values logged
+  // before a change keep their type. The CDPLogger sends an empty variant where a node has no
+  // value, such as for the time its application was stopped; read as is, an unset field gives its
+  // default, 0. Unset fields of a decoded message are not its own properties.
+  _valueFromVariant(variant) {
     if (!variant) return null;
-    switch (type) {
-      case CDPValueType.eDOUBLE:
-        return variant.dValue;
-      case CDPValueType.eFLOAT:
-        return variant.fValue;
-      case CDPValueType.eUINT64:
-        return variant.ui64Value;
-      case CDPValueType.eINT64:
-        return variant.i64Value;
-      case CDPValueType.eUINT:
-        return variant.uiValue;
-      case CDPValueType.eINT:
-        return variant.iValue;
-      case CDPValueType.eUSHORT:
-        return variant.usValue;
-      case CDPValueType.eSHORT:
-        return variant.sValue;
-      case CDPValueType.eUCHAR:
-        return variant.ucValue;
-      case CDPValueType.eCHAR:
-        return variant.cValue;
-      case CDPValueType.eBOOL:
-        return variant.bValue;
-      case CDPValueType.eSTRING:
-        return variant.strValue;
-      default:
-        return null;
-    }
+    const field = VALUE_FIELDS.find(name => Object.prototype.hasOwnProperty.call(variant, name));
+    return field === undefined ? null : variant[field];
   }
 
   _sendQueuedRequests() {

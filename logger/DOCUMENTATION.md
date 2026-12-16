@@ -34,6 +34,8 @@ The standalone `studio.logger.Client("host:port")` connects directly to the CDPL
 
 When `noOfDataPoints > 0`, the server divides the requested time range into that many intervals and returns one aggregated sample per interval with `{ min, max, last }` values. Setting `noOfDataPoints = 0` returns full resolution data (every logged sample).
 
+Each value has the type it was logged with: a number for the numeric types (a `Long` for the 64-bit integers where protobufjs decodes them so), a boolean, or a string. A node's type can change, for example when an operator of another type is added to the signal and the logger restarts, and values logged before the change keep their old type, so check the type of each value rather than relying on the node's type. A value is `null` where the node had no value, such as for the time its application was stopped.
+
 For large time ranges, full resolution queries can return very large result sets. The server limits responses to 50,000 rows (API 3.2+). For larger data sets, query in patches by advancing `startS` through the time range.
 
 ### Event Query Filtering
