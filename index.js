@@ -1231,8 +1231,15 @@ studio.internal = (function(proto) {
           // notifyApplications() after the proxy tunnel connects (via
           // tryConnectPendingSiblings → connectViaProxy), ensuring the sibling
           // is actually reachable before announcing it.
+          //
+          // Every connection lists all applications of the system, so a tunnel's structure
+          // also holds the page's own application and the other siblings. A tunnel's REMOVE
+          // only says that its sibling lost its own link to that application. Only the
+          // primary connection (the proxy, which speaks for the system) and the connection
+          // that owns an application decide that it is gone (CDP-6556).
           system.async.subscribeToStructure(function(appName, change) {
-            if (change === obj.structure.REMOVE) {
+            if (change === obj.structure.REMOVE
+                && (connection === appConnections[0] || connectionLocalApps.get(connection) === appName)) {
               unannounceApp(appName);
             }
           });
