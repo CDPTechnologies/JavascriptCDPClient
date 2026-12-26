@@ -14,9 +14,11 @@ const { protocol } = studio;
 const {
   ContainerType,
   CDPNodeType,
+  CDPValueType,
   AuthResultCode,
   createHelloMessage,
   createSystemStructureResponse,
+  createAuthResponse,
   createRemoteError,
   createReauthResponse,
   createMockWebSocketFactory
@@ -258,5 +260,148 @@ describe('Reauthentication - Reauth Response Handling', () => {
     } finally {
       global.WebSocket = originalWebSocket;
     }
+  });
+});
+
+describe('Reauthentication - Permissions of the user', () => {
+  const eValueIsReadOnly = protocol.InfoFlags.eValueIsReadOnly;
+  const VALUE_ID = 101;
+  const APP_ID = 100;
+  const originalWebSocket = global.WebSocket;
+  let ws;
+  let client;
+  let value;
+  let username;
+
+  function settle() { // lets the login digests and the promises finish
+    return new Promise(resolve => setTimeout(resolve, 20));
+  }
+
+  function structureRequests() {
+    return ws.sent
+      .map(message => protocol.Container.decode(new Uint8Array(message)))
+      .filter(container => container.messageType === ContainerType.eStructureRequest)
+      .map(container => container.structureRequest.length ? container.structureRequest[0] : 0);
+  }
+
+  function createStructure(nodeId, flags) {
+    const app = { nodeId: APP_ID, name: 'App1', isLocal: true, nodeType: CDPNodeType.CDP_APPLICATION };
+    const property = { nodeId: VALUE_ID, name: 'Value', nodeType: CDPNodeType.CDP_PROPERTY,
+                       valueType: CDPValueType.eDOUBLE, flags };
+    return protocol.Container.encode(protocol.Container.create({
+      messageType: ContainerType.eStructureResponse,
+      structureResponse: [nodeId === APP_ID ? { info: app, node: [{ info: property }] } : { info: property }]
+    })).finish();
+  }
+
+  async function answerStructureRequests(flags) {
+    for (let answered = 0; answered < structureRequests().length; answered++) {
+      const nodeId = structureRequests()[answered];
+      if (nodeId === 0)
+        ws.simulateMessage(createSystemStructureResponse('TestSystem', [
+          { name: 'App1', nodeId: APP_ID, isLocal: true, nodeType: CDPNodeType.CDP_APPLICATION }
+        ]));
+      else
+        ws.simulateMessage(createStructure(nodeId, flags));
+      await settle();
+    }
+  }
+
+  async function logInAfterIdleLock(name, resultCode = AuthResultCode.eGranted) {
+    username = name;
+    ws.sent.length = 0;
+    ws.simulateMessage(createRemoteError(0, eAUTH_RESPONSE_EXPIRED, 'Session expired', new Uint8Array(16)));
+    await settle();
+    ws.simulateMessage(createReauthResponse(resultCode, ''));
+    await settle();
+  }
+
+  beforeEach(async () => {
+    const { MockWebSocket, instances } = createMockWebSocketFactory();
+    global.WebSocket = MockWebSocket;
+    username = 'observer';
+    client = new studio.api.Client('ws://127.0.0.1:7689', {
+      credentialsRequested: async () => ({ Username: username, Password: 'password' })
+    }, false);
+    const find = client.find('App1.Value');
+    await settle();
+    ws = instances[0];
+    ws.simulateMessage(createHelloMessage({ compatVersion: 4, challenge: new Uint8Array(16) }));
+    await settle();
+    ws.sent.length = 0; // the AuthRequest is not a Container
+    ws.simulateMessage(createAuthResponse(AuthResultCode.eGranted, ''));
+    await settle();
+    await answerStructureRequests(eValueIsReadOnly);
+    value = await find;
+  });
+
+  afterEach(() => {
+    client.close();
+    global.WebSocket = originalWebSocket;
+  });
+
+  test('should read the permissions again when another user logs in', async () => {
+    expect(value.info().flags & eValueIsReadOnly).toBeTruthy();
+
+    await logInAfterIdleLock('operator');
+    await answerStructureRequests(0);
+
+    expect(value.info().flags & eValueIsReadOnly).toBeFalsy();
+    expect(value.isValid()).toBe(true);
+  });
+
+  test('should read the permissions again when the password of the other user expires soon', async () => {
+    await logInAfterIdleLock('operator', AuthResultCode.eGrantedPasswordWillExpireSoon);
+
+    expect(structureRequests()).toEqual([0]);
+  });
+
+  test('should not read the structure again when the same user logs in', async () => {
+    await logInAfterIdleLock('Observer'); // user names are not case sensitive
+
+    expect(structureRequests()).toEqual([]);
+  });
+
+  test('should not read the structure again when the login of another user fails', async () => {
+    await logInAfterIdleLock('operator', AuthResultCode.eInvalidChallengeResponse);
+
+    expect(structureRequests()).toEqual([]);
+  });
+
+  test('should tell that a value is read-only when it is written', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const isWritable = value.setValue(5);
+
+    expect(isWritable).toBe(false);
+    expect(value.lastValue()).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('App1.Value');
+
+    value.setValue(6);
+    expect(warn).toHaveBeenCalledTimes(1); // once for each time the permissions are read
+    warn.mockRestore();
+  });
+
+  test('should send a write to a read-only value, as the server decides', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    ws.sent.length = 0;
+
+    value.setValue(5);
+
+    const container = protocol.Container.decode(new Uint8Array(ws.sent[0]));
+    expect(container.messageType).toBe(ContainerType.eSetterRequest);
+    warn.mockRestore();
+  });
+
+  test('should write a value that is not read-only without a warning', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await logInAfterIdleLock('operator');
+    await answerStructureRequests(0);
+
+    expect(value.setValue(5)).toBe(true);
+    expect(value.lastValue()).toBe(5);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

@@ -19,8 +19,17 @@ const {
   ContainerType,
   AuthResultCode,
   createHelloMessage,
-  createAuthResponse
+  createAuthResponse,
+  createMockWebSocketFactory
 } = fakeData;
+
+function expectLoggedInWithStructureRequest(socket, credentialsRequested) {
+  expect(credentialsRequested).toHaveBeenCalledTimes(1);
+  const [authRequest, ...afterLogin] = socket.sent;
+  expect(protocol.AuthRequest.decode(new Uint8Array(authRequest)).userId).toBe('testuser');
+  const types = afterLogin.map(message => protocol.Container.decode(new Uint8Array(message)).messageType);
+  expect(types).toEqual([ContainerType.eStructureRequest, ContainerType.eServicesRequest]);
+}
 
 describe('Authentication - Hello with Challenge', () => {
   test('should request credentials when Hello contains challenge', async () => {
@@ -332,10 +341,7 @@ describe('Authentication - End-to-End Auth Response Handling', () => {
     handler.handle(createAuthResponse(AuthResultCode.eGranted, 'Welcome'));
     await new Promise(resolve => setTimeout(resolve, 100));
 
-    // After eGranted, should have sent more messages (structure request)
-    // Note: Auth request is sent as Hello, then after eGranted we get Container messages
-    // We can't use getAllSentContainers() because some messages are Hello format
-    expect(socket.sent.length).toBeGreaterThanOrEqual(2);
+    expectLoggedInWithStructureRequest(socket, credentialsCalled);
   });
 
   test('should re-prompt credentials after receiving eInvalidChallengeResponse', async () => {
@@ -395,7 +401,75 @@ describe('Authentication - End-to-End Auth Response Handling', () => {
     handler.handle(createAuthResponse(AuthResultCode.eGrantedPasswordWillExpireSoon, 'Password expires in 7 days'));
     await new Promise(resolve => setTimeout(resolve, 100));
 
-    // Should proceed - more messages sent after auth success
-    expect(socket.sent.length).toBeGreaterThanOrEqual(2);
+    expectLoggedInWithStructureRequest(socket, credentialsCalled);
+  });
+});
+
+describe('Authentication - Page without crypto.subtle', () => {
+  // Browsers offer crypto.subtle only to pages opened over https or from localhost
+  const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  const originalWebSocket = global.WebSocket;
+  const challenge = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  let instances;
+  let client;
+  let credentialsRequested;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true, writable: true });
+    const factory = createMockWebSocketFactory();
+    instances = factory.instances;
+    global.WebSocket = factory.MockWebSocket;
+    credentialsRequested = jest.fn().mockResolvedValue({ Username: 'testuser', Password: 'testpass' });
+    client = new studio.api.Client('ws://127.0.0.1:7689', { credentialsRequested });
+  });
+
+  afterEach(() => {
+    client.close();
+    Object.defineProperty(globalThis, 'crypto', originalCrypto);
+    global.WebSocket = originalWebSocket;
+    jest.useRealTimers();
+  });
+
+  async function connect(promise, hello) {
+    const outcome = promise.then(value => ({ value }), error => ({ error }));
+    await jest.advanceTimersByTimeAsync(10);
+    instances[instances.length - 1].simulateMessage(createHelloMessage({ compatVersion: 4, ...hello }));
+    await jest.advanceTimersByTimeAsync(10);
+    return Promise.race([outcome, Promise.resolve({ pending: true })]);
+  }
+
+  test('should reject root() with the reason, without asking for credentials', async () => {
+    const { error } = await connect(client.root(), { challenge });
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.code).toBe('LOGIN_NEEDS_SECURE_PAGE');
+    expect(error.message).toMatch(/https.*localhost/);
+    expect(credentialsRequested).not.toHaveBeenCalled();
+  });
+
+  test('should reject find() with the reason', async () => {
+    const { error } = await connect(client.find('App1.Value'), { challenge });
+
+    expect(error.code).toBe('LOGIN_NEEDS_SECURE_PAGE');
+  });
+
+  test('should not keep the failed connection or reconnect it', async () => {
+    await connect(client.root(), { challenge });
+    expect(client._getAppConnections()).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(instances).toHaveLength(1);
+
+    await connect(client.root(), { challenge });
+    expect(client._getAppConnections()).toHaveLength(0);
+    expect(instances).toHaveLength(2);
+  });
+
+  test('should still connect when the server requires no login', async () => {
+    const { error } = await connect(client.root(), {});
+
+    expect(error).toBeUndefined();
+    const sent = instances[0].sent.map(message => protocol.Container.decode(new Uint8Array(message)).messageType);
+    expect(sent).toContain(ContainerType.eStructureRequest);
   });
 });
