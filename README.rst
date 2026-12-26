@@ -271,11 +271,14 @@ studio.api.Client(uri, notificationListener, autoConnect)
       Function applicationAcceptanceRequested must return a Promise of void. Can be used to popup system use notification message and ask for confirmation to continue.
       Function credentialsRequested must return a Promise of dictionary containing 'Username' and 'Password' as keys for authentication.
       It is called again when the server needs a new login, such as after an idle lockout. If another user logs in then,
-      the client reads the structure again, so node.info().flags tells what the new user may write.
+      the client reads the structure again, so node.info().flags tells what the new user may write. A node that the new
+      user may not see becomes invalid (REMOVE is reported). When a user who may see it logs in, it becomes valid again
+      (ADD is reported) and its subscriptions continue, so do not subscribe to it again.
 
       In a browser, logging in works only on a page opened over https or from localhost. On other pages
-      credentialsRequested is not called: client.root() and client.find() reject with an Error that has
-      code 'LOGIN_NEEDS_SECURE_PAGE'.
+      credentialsRequested is not called and the client does not try to connect again: client.root() and client.find()
+      reject with an Error that has code 'LOGIN_NEEDS_SECURE_PAGE'. If only a sibling application needs the login, only
+      client.find() for that application does.
 
     autoConnect - Tries to reconnect once disconnected. By default is enabled.
 
@@ -537,8 +540,8 @@ node.setValue(value, timestamp)
 
 - Returns
 
-    true, or false when the node is read-only for the logged in user (info().flags has eValueIsReadOnly). The server
-    ignores values written to a read-only node, and the client logs a warning.
+    true, or false when the server ignores the value: the node is read-only for the logged in user (info().flags has
+    eValueIsReadOnly), for which the client also logs a warning, or the session is locked until the user logs in again.
 
 - Usage
 

@@ -21,6 +21,7 @@ const {
   createAuthResponse,
   createRemoteError,
   createReauthResponse,
+  createSingleGetterResponse,
   createMockWebSocketFactory
 } = fakeData;
 
@@ -272,67 +273,105 @@ describe('Reauthentication - Permissions of the user', () => {
   let client;
   let value;
   let username;
+  let credentialsRequested;
 
-  function settle() { // lets the login digests and the promises finish
-    return new Promise(resolve => setTimeout(resolve, 20));
+  let instances;
+
+  async function settle() { // lets the received messages and the promises be handled, which needs no timers
+    for (let i = 0; i < 10; i++)
+      await new Promise(resolve => setImmediate(resolve));
+  }
+
+  async function until(isDone) { // the login digests take their time
+    while (!isDone())
+      await new Promise(resolve => setTimeout(resolve, 1));
+  }
+
+  function sentContainers(messageType) {
+    return ws.sent
+      .map(message => protocol.Container.decode(new Uint8Array(message)))
+      .filter(container => container.messageType === messageType);
   }
 
   function structureRequests() {
-    return ws.sent
-      .map(message => protocol.Container.decode(new Uint8Array(message)))
-      .filter(container => container.messageType === ContainerType.eStructureRequest)
+    return sentContainers(ContainerType.eStructureRequest)
       .map(container => container.structureRequest.length ? container.structureRequest[0] : 0);
   }
 
-  function createStructure(nodeId, flags) {
+  function createStructure(nodeId, flags, isValueVisible) {
     const app = { nodeId: APP_ID, name: 'App1', isLocal: true, nodeType: CDPNodeType.CDP_APPLICATION };
     const property = { nodeId: VALUE_ID, name: 'Value', nodeType: CDPNodeType.CDP_PROPERTY,
                        valueType: CDPValueType.eDOUBLE, flags };
     return protocol.Container.encode(protocol.Container.create({
       messageType: ContainerType.eStructureResponse,
-      structureResponse: [nodeId === APP_ID ? { info: app, node: [{ info: property }] } : { info: property }]
+      structureResponse: [nodeId === APP_ID ? { info: app, node: isValueVisible ? [{ info: property }] : [] } : { info: property }]
     })).finish();
   }
 
-  async function answerStructureRequests(flags) {
+  /** Answers the structure requests as for a user with the given flags for Value, who may see it or not. */
+  async function answerStructureRequests(flags, isValueVisible = true) {
     for (let answered = 0; answered < structureRequests().length; answered++) {
       const nodeId = structureRequests()[answered];
       if (nodeId === 0)
         ws.simulateMessage(createSystemStructureResponse('TestSystem', [
           { name: 'App1', nodeId: APP_ID, isLocal: true, nodeType: CDPNodeType.CDP_APPLICATION }
         ]));
-      else
-        ws.simulateMessage(createStructure(nodeId, flags));
+      else if (nodeId === APP_ID || isValueVisible)
+        ws.simulateMessage(createStructure(nodeId, flags, isValueVisible));
       await settle();
     }
+  }
+
+  function lockSession(challenge = new Uint8Array(16)) {
+    ws.simulateMessage(createRemoteError(0, eAUTH_RESPONSE_EXPIRED, 'Session expired', challenge));
+    return settle();
   }
 
   async function logInAfterIdleLock(name, resultCode = AuthResultCode.eGranted) {
     username = name;
     ws.sent.length = 0;
-    ws.simulateMessage(createRemoteError(0, eAUTH_RESPONSE_EXPIRED, 'Session expired', new Uint8Array(16)));
-    await settle();
+    await lockSession();
+    await until(() => sentContainers(ContainerType.eReauthRequest).length > 0);
     ws.simulateMessage(createReauthResponse(resultCode, ''));
     await settle();
   }
 
-  beforeEach(async () => {
-    const { MockWebSocket, instances } = createMockWebSocketFactory();
-    global.WebSocket = MockWebSocket;
-    username = 'observer';
-    client = new studio.api.Client('ws://127.0.0.1:7689', {
-      credentialsRequested: async () => ({ Username: username, Password: 'password' })
-    }, false);
-    const find = client.find('App1.Value');
-    await settle();
-    ws = instances[0];
+  async function logInToSocket(index) {
+    await until(() => instances.length > index);
+    await new Promise(resolve => setTimeout(resolve, 5)); // the mock socket opens
+    ws = instances[index];
+    ws.sent.length = 0;
     ws.simulateMessage(createHelloMessage({ compatVersion: 4, challenge: new Uint8Array(16) }));
-    await settle();
+    await until(() => ws.sent.length > 0);
     ws.sent.length = 0; // the AuthRequest is not a Container
     ws.simulateMessage(createAuthResponse(AuthResultCode.eGranted, ''));
     await settle();
-    await answerStructureRequests(eValueIsReadOnly);
-    value = await find;
+  }
+
+  async function connect(user, { isValueVisible = true, autoConnect = false } = {}) {
+    username = user;
+    const factory = createMockWebSocketFactory();
+    instances = factory.instances;
+    global.WebSocket = factory.MockWebSocket;
+    credentialsRequested = jest.fn(async () => ({ Username: username, Password: 'password' }));
+    client = new studio.api.Client('ws://127.0.0.1:7689', { credentialsRequested }, autoConnect);
+    const root = client.root();
+    await logInToSocket(0);
+    await answerStructureRequests(eValueIsReadOnly, isValueVisible);
+    await root;
+  }
+
+  async function findValue(flags, isValueVisible = true) {
+    ws.sent.length = 0;
+    const outcome = client.find('App1.Value').then(node => ({ node }), error => ({ error }));
+    await settle();
+    await answerStructureRequests(flags, isValueVisible);
+    return outcome;
+  }
+
+  beforeEach(async () => {
+    await connect('observer');
+    value = (await findValue(eValueIsReadOnly)).node;
   });
 
   afterEach(() => {
@@ -353,7 +392,7 @@ describe('Reauthentication - Permissions of the user', () => {
   test('should read the permissions again when the password of the other user expires soon', async () => {
     await logInAfterIdleLock('operator', AuthResultCode.eGrantedPasswordWillExpireSoon);
 
-    expect(structureRequests()).toEqual([0]);
+    expect(structureRequests()).toEqual([0, APP_ID, VALUE_ID]);
   });
 
   test('should not read the structure again when the same user logs in', async () => {
@@ -403,5 +442,112 @@ describe('Reauthentication - Permissions of the user', () => {
     expect(value.lastValue()).toBe(5);
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  test('should tell that a value is not written while the session is locked', async () => {
+    await logInAfterIdleLock('operator');
+    await answerStructureRequests(0);
+    value.setValue(5);
+    credentialsRequested.mockReturnValueOnce(new Promise(() => {})); // the user has not answered yet
+    await lockSession();
+
+    expect(value.setValue(6)).toBe(false);
+    expect(value.lastValue()).toBe(5);
+  });
+
+  test('should answer the last challenge when a write was refused while the user logs in', async () => {
+    const firstChallenge = new Uint8Array(16).fill(1);
+    const lastChallenge = new Uint8Array(16).fill(2);
+    const credentials = { Username: 'observer', Password: 'password' };
+    const callsBefore = credentialsRequested.mock.calls.length;
+    let logIn;
+    credentialsRequested.mockReturnValueOnce(new Promise(resolve => { logIn = () => resolve(credentials); }));
+    ws.sent.length = 0;
+
+    await lockSession(firstChallenge);
+    await lockSession(lastChallenge); // the server refuses the write with a new challenge
+    logIn();
+    await until(() => sentContainers(ContainerType.eReauthRequest).length > 0);
+
+    const expected = await protocol.CreateAuthRequest(credentials, lastChallenge);
+    const [request] = sentContainers(ContainerType.eReauthRequest);
+    expect(Buffer.from(request.reAuthRequest.challengeResponse[0].response))
+      .toEqual(Buffer.from(expected.challengeResponse[0].response));
+    expect(credentialsRequested).toHaveBeenCalledTimes(callsBefore + 1);
+  });
+
+  test('should find nodes while the structure is read again for another user', async () => {
+    client.close();
+    await connect('observer'); // nothing was found yet
+    await logInAfterIdleLock('operator');
+    const applications = [];
+    (await client.root()).forEachChild(app => applications.push(app.name()));
+    const find = client.find('App1.Value');
+    await settle();
+    await answerStructureRequests(0);
+
+    expect(applications).toEqual(['App1']);
+    expect((await find).info().flags & eValueIsReadOnly).toBeFalsy();
+  });
+
+  test('should find a node that only the next user may see', async () => {
+    client.close();
+    await connect('observer', { isValueVisible: false });
+    expect((await findValue(0, false)).error).toBeDefined();
+
+    await logInAfterIdleLock('operator');
+    const find = client.find('App1.Value'); // before the structure for the operator has arrived
+    await settle();
+    await answerStructureRequests(0);
+
+    expect((await find).isValid()).toBe(true);
+  });
+
+  test('should continue the subscriptions of a node that was hidden from another user', async () => {
+    const values = [];
+    value.subscribeToValues(newValue => values.push(newValue));
+
+    await logInAfterIdleLock('guest');
+    await answerStructureRequests(0, false);
+    expect(value.isValid()).toBe(false);
+    expect((await findValue(0, false)).error).toBeDefined();
+
+    await logInAfterIdleLock('operator');
+    await answerStructureRequests(0);
+    expect(value.isValid()).toBe(true);
+    expect(sentContainers(ContainerType.eGetterRequest)).toHaveLength(1);
+    ws.simulateMessage(createSingleGetterResponse(VALUE_ID, 7));
+    await settle();
+    expect(values).toEqual([7]);
+    expect((await findValue(0)).node.isValid()).toBe(true);
+  });
+
+  test('should handle the structure of a node that was hidden meanwhile', async () => {
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    await logInAfterIdleLock('guest');
+    await answerStructureRequests(0, false);
+
+    ws.simulateMessage(createStructure(VALUE_ID, 0, true));
+    await settle();
+
+    expect(log.mock.calls.flat().join()).not.toContain('Container Error');
+    log.mockRestore();
+  });
+
+  test('should continue subscriptions when the connection is lost while reading for another user', async () => {
+    client.close();
+    await connect('observer', { autoConnect: true });
+    const values = [];
+    (await findValue(eValueIsReadOnly)).node.subscribeToValues(newValue => values.push(newValue));
+    await logInAfterIdleLock('operator');
+
+    ws.onclose({ code: 1006 });
+    await logInToSocket(1); // after the reconnect delay of about a second
+    await answerStructureRequests(0);
+
+    expect(sentContainers(ContainerType.eGetterRequest).length).toBeGreaterThan(0);
+    ws.simulateMessage(createSingleGetterResponse(VALUE_ID, 7));
+    await settle();
+    expect(values).toEqual([7]);
   });
 });

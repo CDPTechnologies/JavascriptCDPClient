@@ -18,7 +18,13 @@ const {
   FakeTransport,
   ContainerType,
   AuthResultCode,
+  CDPNodeType,
+  ServiceMessageKind,
   createHelloMessage,
+  createSystemStructureResponse,
+  createServicesNotification,
+  createStudioApiServiceInfo,
+  createServiceMessage,
   createAuthResponse,
   createMockWebSocketFactory
 } = fakeData;
@@ -463,6 +469,97 @@ describe('Authentication - Page without crypto.subtle', () => {
     await connect(client.root(), { challenge });
     expect(client._getAppConnections()).toHaveLength(0);
     expect(instances).toHaveLength(2);
+  });
+
+  test('should reject find() with the reason also when it is not to wait', async () => {
+    const { error } = await connect(client.find('App1.Value', { timeout: 0 }), { challenge });
+
+    expect(error.code).toBe('LOGIN_NEEDS_SECURE_PAGE');
+  });
+
+  const app1 = { name: 'App1', nodeId: 100, isLocal: true, nodeType: CDPNodeType.CDP_APPLICATION };
+  const app2 = { name: 'App2', nodeId: 200, isLocal: false, nodeType: CDPNodeType.CDP_APPLICATION,
+                 serverAddr: '10.0.0.2', serverPort: 7689 };
+
+  async function receive(message, socket = instances[0]) {
+    socket.simulateMessage(message);
+    await jest.advanceTimersByTimeAsync(10);
+  }
+
+  async function outcomeOf(promise) {
+    let outcome = 'pending';
+    promise.then(() => { outcome = 'resolved'; }, error => { outcome = error; });
+    await jest.advanceTimersByTimeAsync(100);
+    return outcome;
+  }
+
+  test('should tell the reason when the server requires a login after a reconnect', async () => {
+    const root = client.root();
+    await jest.advanceTimersByTimeAsync(10);
+    await receive(createHelloMessage({ compatVersion: 4 }));
+    await receive(createSystemStructureResponse('TestSystem', [app1]));
+    await root;
+    const waiting = client.find('App3').catch(error => error);
+
+    instances[0].onclose({ code: 1006 });
+    await jest.advanceTimersByTimeAsync(2000);
+    await receive(createHelloMessage({ compatVersion: 4, challenge }), instances[1]);
+
+    expect(await waiting).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+    expect(await outcomeOf(client.root())).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+    expect(await outcomeOf(client.find('App1'))).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+    expect(await outcomeOf(client.find('App1', { timeout: 0 }))).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+  });
+
+  describe('with a sibling application behind the proxy', () => {
+    const services = () => createServicesNotification([createStudioApiServiceInfo(1, 'App2', '10.0.0.2', '7689')]);
+
+    function connectMessages() {
+      return instances[0].getAllSentContainers().flatMap(container => container.serviceMessage || [])
+        .filter(message => message.kind === ServiceMessageKind.eConnect);
+    }
+
+    async function answerSibling(hello) {
+      const instanceId = Number(connectMessages().pop().instanceId);
+      await receive(createServiceMessage(1, instanceId, ServiceMessageKind.eConnected));
+      await receive(createServiceMessage(1, instanceId, ServiceMessageKind.eData, createHelloMessage(hello)));
+      return instanceId;
+    }
+
+    beforeEach(async () => {
+      const root = client.root();
+      await jest.advanceTimersByTimeAsync(10);
+      await receive(createHelloMessage({ compatVersion: 4 }));
+      await receive(services());
+      await receive(createSystemStructureResponse('TestSystem', [app1, app2]));
+      await root;
+    });
+
+    test('should reject find() with the reason and not connect again and again', async () => {
+      const waiting = client.find('App2.Value').catch(error => error);
+      await answerSibling({ compatVersion: 4, challenge });
+      for (let i = 0; i < 3; i++)
+        await receive(services());
+
+      expect(connectMessages()).toHaveLength(1);
+      expect(await waiting).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+      expect(await outcomeOf(client.find('App2.Value'))).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+      expect(await outcomeOf(client.find('App2.Value', { timeout: 0 }))).toHaveProperty('code', 'LOGIN_NEEDS_SECURE_PAGE');
+      expect(await outcomeOf(client.find('App1'))).toBe('resolved');
+    });
+
+    test('should connect to the sibling again when it has restarted without requiring a login', async () => {
+      await answerSibling({ compatVersion: 4, challenge });
+      await receive(createServicesNotification([]));
+      await receive(services());
+      expect(connectMessages()).toHaveLength(2);
+
+      const instanceId = await answerSibling({ compatVersion: 4 });
+      const structure = createSystemStructureResponse('TestSystem', [{ ...app2, isLocal: true }]);
+      await receive(createServiceMessage(1, instanceId, ServiceMessageKind.eData, structure));
+
+      expect(await outcomeOf(client.find('App2'))).toBe('resolved');
+    });
   });
 
   test('should still connect when the server requires no login', async () => {
