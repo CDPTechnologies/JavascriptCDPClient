@@ -204,8 +204,24 @@ studio.protocol = (function(ProtoBuf) {
     return tmp.buffer;
   }
 
+  /** Tells whether this page can log in: browsers offer crypto.subtle only over https and on localhost. */
+  function canLogIn() {
+    return typeof crypto !== 'undefined' && !!crypto.subtle;
+  }
+
+  function createInsecurePageError() {
+    var error = new Error("Can not log in, as this page is not secure: the browser offers no crypto.subtle to it. "
+      + "Open the page over https, or from localhost.");
+    error.code = 'LOGIN_NEEDS_SECURE_PAGE';
+    return error;
+  }
+
   obj.CreateAuthRequest = function (dict, challenge) {
     return new Promise(function(resolve, reject) {
+      if (!canLogIn()) {
+        reject(createInsecurePageError());
+        return;
+      }
       var authReq = obj.AuthRequest.create();
       var username = dict.Username || '';
       var password = dict.Password || '';
@@ -282,6 +298,11 @@ studio.protocol = (function(ProtoBuf) {
     }.bind(this);
   }
 
+  /** Tells whether the result code of an AuthResponse means that the user is logged in. */
+  obj.isLoginGranted = function(resultCode) {
+    return resultCode == obj.AuthResultCode.eGranted || resultCode == obj.AuthResultCode.eGrantedPasswordWillExpireSoon;
+  };
+
   function AuthHandler(socket, metadata, credentialsRequested, onContainer, onError){
     this.name = "AuthResponse";
     this.metadata = metadata;
@@ -294,6 +315,7 @@ studio.protocol = (function(ProtoBuf) {
           return obj.CreateAuthRequest(dict, metadata.challenge);
         })
         .then(function(request){
+          metadata.requestedUserId = request.userId;
           socket.send(obj.AuthRequest.encode(request).finish());
         })
         .catch(function(err){
@@ -312,8 +334,9 @@ studio.protocol = (function(ProtoBuf) {
           return resolve(new ErrorHandler());
         }
 
-        if (authResponse.resultCode == obj.AuthResultCode.eGranted)
+        if (obj.isLoginGranted(authResponse.resultCode))
         {
+          metadata.userId = metadata.requestedUserId;
           var container = obj.Container.create();
           container.messageType = obj.ContainerType.eStructureRequest;
           socket.send(obj.Container.encode(container).finish());
@@ -329,7 +352,7 @@ studio.protocol = (function(ProtoBuf) {
     }.bind(this);
   }
 
-  function HelloHandler(socket, notificationListener, onContainer, onError){
+  function HelloHandler(socket, notificationListener, onContainer, onError, onLoginImpossible){
     this.name = "Hello";
 
     this.handle = function(message){
@@ -384,6 +407,11 @@ studio.protocol = (function(ProtoBuf) {
                 resolve(new ErrorHandler());
                 return;
               }
+              if (!canLogIn()) {
+                resolve(new ErrorHandler());
+                onLoginImpossible(createInsecurePageError());
+                return;
+              }
 
               var authHandler = new AuthHandler(socket, metadata, notificationListener.credentialsRequested, onContainer, onError);
               var userAuthResult = new studio.api.UserAuthResult(obj.AuthResultCode.eCredentialsRequired, 'Credentials required');
@@ -409,9 +437,11 @@ studio.protocol = (function(ProtoBuf) {
   obj.Handler = function(socket, notificationListener) {
     this.onContainer = undefined;
     this.onError = undefined;
+    this.onLoginImpossible = undefined; // called with an Error when this page can not log in to the server
     var onContainer = function(container, metadata) {(this.onContainer && this.onContainer(container, metadata));}.bind(this);
     var onError = function(){(this.onError && this.onError());}.bind(this);
-    var handler = new HelloHandler(socket, notificationListener, onContainer, onError);
+    var onLoginImpossible = function(error){(this.onLoginImpossible && this.onLoginImpossible(error));}.bind(this);
+    var handler = new HelloHandler(socket, notificationListener, onContainer, onError, onLoginImpossible);
     var messageQueue = [];
     var processing = false;
 
@@ -653,6 +683,8 @@ studio.internal = (function(proto) {
     var app = appConnection;
     var structureFetched = false;
     var childMap = new Map();
+    var hiddenChildren = new Map(); // by name, the children the current user may not see but an earlier one could
+    var isRereadForUser = false; // the structure was requested again as another user logged in
     var givenPromises = new Map();
     var childIterators = [];
     var valueSubscriptions = [];
@@ -660,6 +692,7 @@ studio.internal = (function(proto) {
     var eventSubscriptions = [];
     var lastValue;
     var lastInfo = null; //when we get this, if there are any child requests we need to fetch child fetch too
+    var infoWarnedAbout = null; // the lastInfo for which a write to a read-only node was warned about
     var valid = true;
     var hasActiveValueSubscription = false; // track if we've sent a getter request to server
     var lastServerTimestamp = null; // for value dedup after reconnect
@@ -712,11 +745,35 @@ studio.internal = (function(proto) {
 
     this.invalidate = function() {
       valid = false;
+      this.rejectPending();
+    };
+
+    this.revalidate = function() {
+      valid = true;
+    };
+
+    /** Tells whether the structure of this node has been read, also while it is being read again. */
+    this.wasStructureRead = function() {
+      return structureFetched || childMap.size > 0 || hiddenChildren.size > 0;
+    };
+
+    /** Reads the structure again as another user logged in: children missing from it are hidden, not removed. */
+    this.rereadForUser = function() {
+      isRereadForUser = true;
+      this.async.fetch();
+    };
+
+    this.isRereadForUser = function() {
+      return isRereadForUser;
+    };
+
+    /** Rejects the callers waiting for the structure of this node, with reason or else with their node. */
+    this.rejectPending = function(reason) {
       givenPromises.forEach(function(promiseHandlers, apiNode) {
         promiseHandlers.forEach(function(promiseHandler) {
           try {
             clearTimeout(promiseHandler.timer);
-            promiseHandler.reject(apiNode);
+            promiseHandler.reject(reason || apiNode);
           } catch (e) { /* ignore */ }
         });
       });
@@ -781,12 +838,26 @@ studio.internal = (function(proto) {
       childMap.delete(node.name());
     };
 
+    /** Removes the child, but keeps it with its subscriptions for a user who may see it: see takeHidden(). */
+    this.hide = function(node) {
+      this.remove(node);
+      hiddenChildren.set(node.name(), node);
+    };
+
+    /** Returns the hidden child of that name, if any, for adding it again. */
+    this.takeHidden = function(name) {
+      var node = hiddenChildren.get(name);
+      hiddenChildren.delete(name);
+      return node;
+    };
+
     this.child = function(name) {
       return childMap.get(name);
     };
 
     this.done = function() {
       structureFetched = true;
+      isRereadForUser = false;
       valid = true; // Re-validate node when structure is successfully fetched
       givenPromises.forEach(function (promiseHandlers, apiNode) {
         promiseHandlers.forEach(function(promiseHandler) {
@@ -1063,10 +1134,23 @@ studio.internal = (function(proto) {
       app.makeChildRemoveRequest(id, name);
     };
 
+    /**
+     * Sends the value and returns whether the user can write it now: not when the node is read-only or the server
+     * waits for a new login. The value is sent even then, as the server decides and can have changed its mind since,
+     * but it is not taken as the last value.
+     */
     this.async.sendValue = function(value, timestamp) {
-      lastValue = value;
+      var isReadOnly = !!(lastInfo.flags & proto.InfoFlags.eValueIsReadOnly);
+      var isWritable = !isReadOnly && !app.isLoginPending();
+      if (isWritable)
+        lastValue = value;
+      else if (isReadOnly && infoWarnedAbout !== lastInfo) {
+        infoWarnedAbout = lastInfo;
+        console.warn(self.path() + " is read-only for this user, so the server ignores values written to it.");
+      }
       app.makeSetterRequest(id, lastInfo.valueType, value, timestamp);
       //when offline must queue or update pending set request and call set callbacks ...???
+      return isWritable;
     };
 
     this.async._makeGetterRequest = function() {
@@ -1098,6 +1182,8 @@ studio.internal = (function(proto) {
 	    var everSeenApps = new Set();
 	    var pendingFindWaiters = []; // for find() waiting on late apps
 	    var pendingFetches = [];
+    var loginErrors = new Map(); // by app name, {address, error} of the apps this page can not log in to
+    var primaryLoginError = null; // set when this page can not log in to the primary connection any more
 	    var connectionLocalApps = new Map(); // Maps AppConnection → local app name
 	    var this_ = this;
 
@@ -1150,6 +1236,46 @@ studio.internal = (function(proto) {
       return everSeenApps.has(appName);
     };
 
+    // Returns the Error telling why this page can not log in to the app, if so
+    this.loginError = function(appName) {
+      var entry = loginErrors.get(appName);
+      return primaryLoginError || (entry && entry.error);
+    };
+
+    function isLoginImpossibleAt(address) {
+      return Array.from(loginErrors.values()).some(function(entry) { return entry.address === address; });
+    }
+
+    function rejectFindWaiters(error, isRejected) {
+      var rejected = pendingFindWaiters.filter(isRejected);
+      pendingFindWaiters = pendingFindWaiters.filter(function(waiter) { return !isRejected(waiter); });
+      rejected.forEach(function(waiter) { waiter.reject(error); });
+    }
+
+    function onPrimaryLoginImpossible(error) {
+      if (!connected)
+        return; // onConnect() rejects its callers, and a later call tries again
+      primaryLoginError = error;
+      rejectFindWaiters(error, function() { return true; });
+    }
+
+    function onSiblingLoginImpossible(address, error) {
+      appConnections[0].root().forEachChildImmediate(function(app) {
+        if (!app.info().isLocal && appAddress(app.info()) === address)
+          loginErrors.set(app.name(), {address: address, error: error});
+      });
+      rejectFindWaiters(error, function(waiter) { return loginErrors.has(waiter.appName); });
+    }
+
+    // Forgets the login errors of siblings that went away, as they can come back without requiring a login
+    function forgetLoginErrorsOfStoppedSiblings(primaryConnection) {
+      loginErrors.forEach(function(entry, appName) {
+        var parts = entry.address.split(':');
+        if (!primaryConnection.isProxyAvailable(parts[0], parts[1]))
+          loginErrors.delete(appName);
+      });
+    }
+
     // Check if client is in direct mode (no proxy protocol)
     this.isDirectMode = function() {
       return appConnections.length > 0 && !appConnections[0].supportsProxyProtocol();
@@ -1168,6 +1294,9 @@ studio.internal = (function(proto) {
       // Check if already available
       if (announcedApps.has(appName)) {
         return Promise.resolve();
+      }
+      if (this.loginError(appName)) {
+        return Promise.reject(this.loginError(appName));
       }
 
       // In direct mode, ask the server now to trigger immediate discovery.
@@ -1253,6 +1382,12 @@ studio.internal = (function(proto) {
       return new Promise(function (resolve, reject) {
         var appConnection = new obj.AppConnection(url, notificationListener, autoConnect);
         appConnections.push(appConnection);
+        appConnection.onLoginImpossible = function(error) {
+          if (appConnection === appConnections[0])
+            onPrimaryLoginImpossible(error);
+          else
+            onSiblingLoginImpossible(url, error);
+        };
 
         // Direct mode lifecycle: connection close → DISCONNECT, reconnect → RECONNECT
         appConnection.onDisconnected = function() {
@@ -1273,6 +1408,9 @@ studio.internal = (function(proto) {
 
         appConnection.onServiceConnectionEstablished = function(serviceConnection, instanceKey) {
           serviceConnection.instanceKey = instanceKey;
+          serviceConnection.onLoginImpossible = function(error) {
+            onSiblingLoginImpossible(serviceConnection.siblingKey, error);
+          };
           appConnections.push(serviceConnection);
           registerConnection(serviceConnection, function(){}, function(){});
         };
@@ -1294,7 +1432,11 @@ studio.internal = (function(proto) {
             // Unintentional disconnect — keep AppConnection alive for reconnection
           });
         };
-        registerConnection(appConnection, resolve, reject);
+        registerConnection(appConnection, resolve, function(err) {
+          if (appConnection.isLoginImpossible())
+            appConnections = appConnections.filter(function(con) { return con !== appConnection; });
+          reject(err);
+        });
       });
     };
 
@@ -1303,7 +1445,7 @@ studio.internal = (function(proto) {
 
     function tryConnectPendingSiblings(primaryConnection) {
       knownSiblings.forEach(function(key) {
-        if (connectedSiblings.has(key)) {
+        if (connectedSiblings.has(key) || isLoginImpossibleAt(key)) {
           return;
         }
         var parts = key.split(':');
@@ -1328,6 +1470,10 @@ studio.internal = (function(proto) {
 	        reject(new Error("Client has been closed"));
 	        return;
 	      }
+      if (primaryLoginError) {
+        reject(primaryLoginError);
+        return;
+      }
 	      if (connected) {
 	        resolve(this_);
 	        return;
@@ -1403,6 +1549,7 @@ studio.internal = (function(proto) {
           });
 
           primaryConnection.onServicesUpdated = function() {
+            forgetLoginErrorsOfStoppedSiblings(primaryConnection);
             // Repopulate knownSiblings from current structure (handles reconnect case)
             system.forEachChild(function (app) {
               var appInfo = app.info();
@@ -1454,7 +1601,8 @@ studio.internal = (function(proto) {
     this.applicationNodes = function() {
       var nodesByName = new Map();
       appConnections.forEach(function(con) {
-        con.root().forEachChild(function(app) {
+        // also while the structure is being read again, as the applications known so far are still there
+        con.root().forEachChildImmediate(function(app) {
           if (isApplicationNode(app)) {
             var existing = nodesByName.get(app.name());
             // Prefer valid nodes over invalid ones
@@ -1608,6 +1756,7 @@ studio.internal = (function(proto) {
 	      announcedApps.clear();
 	      everSeenApps.clear();
 	      connectionLocalApps.clear();
+      loginErrors.clear();
 	      // Reject all pending find waiters
 	      pendingFindWaiters.forEach(function(waiter) {
 	        waiter.reject(new Error("Client closed"));
@@ -1665,7 +1814,7 @@ studio.internal = (function(proto) {
       isPrimaryConnection = false;
     }
 
-    var handler = new proto.Handler(socketTransport, notificationListener);
+    var handler = createHandler();
     var requests = [];
     var nodeMap = new Map();
     var systemNode = new AppNode(appConnection, proto.SYSTEM_NODE_ID);
@@ -1681,6 +1830,7 @@ studio.internal = (function(proto) {
     var servicesTimeoutId = null;
     var reconnectTimeoutId = null;
     var currentMetadata = null;
+    var loginError = null; // set when this page can not log in to the server
     var closedIntentionally = false;  // Set by close() to prevent reconnection
     var hasNotifiedDisconnect = false; // Guard for onDisconnected lifecycle callback
     var hasConnectedBefore = false; // Distinguishes initial connect from reconnect
@@ -1692,13 +1842,59 @@ studio.internal = (function(proto) {
     const STALL_TIMEOUT_MS = (typeof process !== 'undefined' && process.env && Number(process.env.CDP_STALL_TIMEOUT_MS))
         || (INACTIVITY_RESEND_INTERVAL_S + 30) * 1000; // must exceed inactivityResendInterval
     nodeMap.set(systemNode.id(), systemNode);
-    handler.onContainer = handleIncomingContainer;
+
+    function createHandler() {
+      var newHandler = new proto.Handler(socketTransport, notificationListener);
+      newHandler.onContainer = handleIncomingContainer;
+      newHandler.onLoginImpossible = function(error) {
+        console.error(error.message);
+        loginError = error;
+        systemNode.rejectPending(error);
+        appConnection.close(); // connecting again would fail the same way
+        if (appConnection.onLoginImpossible)
+          appConnection.onLoginImpossible(error);
+      };
+      return newHandler;
+    }
+
+    this.isLoginImpossible = function() {
+      return !!loginError;
+    };
+
+    /** Tells whether the server has locked the session and waits for a new login. */
+    this.isLoginPending = function() {
+      return reauthRequestPending;
+    };
+
+    /**
+     * Reads the structure again as another user logged in: which nodes there are and which are read-only depends on the
+     * user. All nodes are requested at once, so that nobody gets the structure of the previous user meanwhile.
+     */
+    function rereadStructureForUser() {
+      Array.from(nodeMap.values()).forEach(function(node) {
+        if (node.wasStructureRead())
+          node.rereadForUser();
+      });
+    }
+
+    /** Hides the node from the user, with the nodes below it. */
+    function hideNode(parentNode, node) {
+      parentNode.hide(node);
+      forgetHiddenNode(node);
+    }
+
+    function forgetHiddenNode(node) {
+      node.invalidate();
+      nodeMap.delete(node.id());
+      node.forEachChildImmediate(forgetHiddenNode);
+    }
+
     this.resubscribe = function(item) {
-          if (item.isStructureFetched()) { //we need to refetch this
+          if (item.wasStructureRead()) { //we need to refetch this
             item.async.fetch();
             item.async.onDone(function(node){
               node.forEachChild(function(child){
-                if (child.isStructureFetched()) {
+                if (child.wasStructureRead()) {
                   appConnection.resubscribe(child);
                 }
               })
@@ -1744,8 +1940,7 @@ studio.internal = (function(proto) {
         cleanupPrimaryConnectionState();
         console.log(logMessage + " (backoff: " + delay + "ms)");
         socketTransport.reconnect(appUrl, proto.BINARY_TYPE);
-        handler = new proto.Handler(socketTransport, notificationListener);
-        handler.onContainer = handleIncomingContainer;
+        handler = createHandler();
       }, delay);
       // Exponential backoff: double up to 30s max
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
@@ -1913,6 +2108,7 @@ studio.internal = (function(proto) {
 
     function resetServicesTimeout() {
       clearTimeout(servicesTimeoutId);
+      if (closedIntentionally) return;
       if (currentMetadata && currentMetadata.compatVersion >= PROXY_MIN_COMPAT_VERSION && isPrimaryConnection) {
         servicesTimeoutId = setTimeout(resendServicesRequest, SERVICES_TIMEOUT_MS);
       }
@@ -2159,7 +2355,10 @@ studio.internal = (function(proto) {
       return currentMetadata && currentMetadata.compatVersion >= PROXY_MIN_COMPAT_VERSION;
     };
 
-    onMessage = function(evt) { handler.handle(evt.data); };
+    onMessage = function(evt) {
+      if (closedIntentionally) return;
+      handler.handle(evt.data);
+    };
     onError = function (ev) {
       if (closedIntentionally) return;
       console.log("Socket error: " + ev.data);
@@ -2355,14 +2554,15 @@ studio.internal = (function(proto) {
       send(proto.Container.encode(msg).finish());
     };
 
-    function makeReauthRequest(dict, challenge) {
+    function makeReauthRequest(dict, metadata) {
       // Set flag BEFORE async to prevent race condition with rapid AUTH_RESPONSE_EXPIRED errors
       reauthRequestPending = true;
-      proto.CreateAuthRequest(dict, challenge)
+      proto.CreateAuthRequest(dict, metadata.challenge)
         .then(function(request){
           var msg = proto.Container.create();
           msg.messageType = proto.ContainerType.eReauthRequest;
           msg.reAuthRequest = request;
+          metadata.requestedUserId = request.userId;
           send(proto.Container.encode(msg).finish());
         })
         .catch(function(err) {
@@ -2378,15 +2578,30 @@ studio.internal = (function(proto) {
       parentNode.add(newNode);
     }
 
+    /** Takes a hidden node into use again, with its subscriptions, as the user may see it. */
+    function showNode(parentNode, node, protoNode) {
+      node.revalidate();
+      nodeMap.set(protoNode.info.nodeId, node);
+      node.update(parentNode, protoNode.info);
+      if (node.wasStructureRead())
+        node.rereadForUser();
+    }
+
     function parseChildNode(parentNode, protoNode) {
       var node = parentNode.child(protoNode.info.name);
-      if (node) {
+      var hiddenNode = node ? undefined : parentNode.takeHidden(protoNode.info.name);
+      if (node && !node.isValid()) { // it was hidden with its parent
+        showNode(parentNode, node, protoNode);
+      } else if (node) {
         if (node.id() != protoNode.info.nodeId) {
           //node id has changed after reconnect
           nodeMap.delete(node.id());
           nodeMap.set(protoNode.info.nodeId, node);
         }
         node.update(parentNode, protoNode.info);
+      } else if (hiddenNode) {
+        showNode(parentNode, hiddenNode, protoNode);
+        parentNode.add(hiddenNode);
       } else {
         addChildNode(parentNode, protoNode);
       }
@@ -2403,8 +2618,12 @@ studio.internal = (function(proto) {
         }
       });
       toRemove.forEach(function(childNode) {
-        parentNode.remove(childNode);
-        nodeMap.delete(childNode.id());
+        if (parentNode.isRereadForUser()) {
+          hideNode(parentNode, childNode);
+        } else {
+          parentNode.remove(childNode);
+          nodeMap.delete(childNode.id());
+        }
       });
     }
 
@@ -2428,6 +2647,8 @@ studio.internal = (function(proto) {
       for (var i = 0; i < protoResponse.length; i++) {
         var protoNode = protoResponse[i];
         var node = nodeMap.get(protoNode.info.nodeId);
+        if (!node)
+          continue; // removed since it was requested
         if (protoNode.info.nodeId != proto.SYSTEM_NODE_ID) {
           parseNodes(node, protoNode);
         } else {
@@ -2483,7 +2704,7 @@ studio.internal = (function(proto) {
       var request = new studio.api.Request(metadata.systemName, metadata.applicationName, metadata.cdpVersion, metadata.systemUseNotification, userAuthResult);
       notificationListener.credentialsRequested(request)
         .then(function(dict){
-          makeReauthRequest(dict, metadata.challenge);
+          makeReauthRequest(dict, metadata);
         })
         .catch(function(err){
           reauthRequestPending = false;  // Allow retry on next eAUTH_RESPONSE_EXPIRED
@@ -2493,17 +2714,22 @@ studio.internal = (function(proto) {
 
     function parseReauthResponse(protoResponse, metadata) {
       reauthRequestPending = false;
-      if (protoResponse.resultCode != proto.AuthResultCode.eGranted && protoResponse.resultCode != proto.AuthResultCode.eGrantedPasswordWillExpireSoon) {
+      if (!proto.isLoginGranted(protoResponse.resultCode)) {
         var userAuthResult = new studio.api.UserAuthResult(protoResponse.resultCode, protoResponse.resultText, protoResponse.additionalChallengeResponseRequired);
         reauthenticate(userAuthResult, metadata);
+      } else if (metadata.userId !== metadata.requestedUserId) {
+        metadata.userId = metadata.requestedUserId;
+        rereadStructureForUser();
       }
     }
 
     function parseErrorResponse(protoResponse, metadata) {
-      if (!reauthRequestPending && protoResponse.code == proto.RemoteErrorCode.eAUTH_RESPONSE_EXPIRED) {
+      var isLoginRequired = protoResponse.code == proto.RemoteErrorCode.eAUTH_RESPONSE_EXPIRED;
+      if (isLoginRequired) // also while the user is logging in, as the server accepts only the last challenge it sent
+        metadata.challenge = protoResponse.challenge;
+      if (!reauthRequestPending && isLoginRequired) {
         reauthRequestPending = true;  // Set BEFORE async to prevent duplicate reauth calls
         var userAuthResult = new studio.api.UserAuthResult(proto.AuthResultCode.eReauthenticationRequired, protoResponse.text, null);
-        metadata.challenge = protoResponse.challenge;
         reauthenticate(userAuthResult, metadata);
       }
       else
@@ -2568,8 +2794,7 @@ studio.internal = (function(proto) {
 
     // Trigger reconnection logic for proxy connections (called by connectViaProxy on reconnect)
     this._triggerReconnect = function() {
-      handler = new proto.Handler(socketTransport, notificationListener);
-      handler.onContainer = handleIncomingContainer;
+      handler = createHandler();
       appConnection.resubscribe(systemNode);
     };
 
@@ -2848,9 +3073,11 @@ studio.api = (function(internal) {
      *
      * @param value
      * @param timestamp (NOTE: setting with timestamp not yet supported)
+     * @returns {boolean} false when the server ignores the value, as the node is read-only for the logged in user or
+     *   the session is locked until the user logs in again.
      */
     this.setValue = function(value, timestamp) {
-      node.async.sendValue(value, timestamp);
+      return node.async.sendValue(value, timestamp);
     };
   }
 
@@ -2924,26 +3151,37 @@ studio.api = (function(internal) {
     };
 
     var findNodeCache = (function() {
-      var memoize = {};
-      var nodes = {};
+      var memoize = {}; // by path, the promise with the parent and the node once known
 
       function f(promise, nodeName, index, arr) {
         var path = arr.slice(0,index+1).join('.');
-        if (memoize[path] && !nodes[path])
-          return memoize[path];
-        else if (memoize[path] && nodes[path] && nodes[path].isValid())
-          return memoize[path];
-        else
-          return memoize[path] = promise.then(
-              function(node) {
-                nodes[path] = node;
-                return node.child(nodeName);
-              },
-              function() {
-                delete nodes[path];
-                delete memoize[path];
-                return new Promise(function(resolve, reject) { reject("Child not found: " + path); });
-              });
+        var cached = memoize[path];
+        if (cached && (!cached.parent || cached.parent.isValid()) && (!cached.node || cached.node.isValid()))
+          return cached.promise;
+
+        var entry = memoize[path] = { parent: null, node: null };
+        function forget() { // a node that is not there now can appear later
+          if (memoize[path] === entry)
+            delete memoize[path];
+        }
+        entry.promise = promise.then(
+            function(node) {
+              entry.parent = node;
+              return node.child(nodeName).then(
+                  function(child) {
+                    entry.node = child;
+                    return child;
+                  },
+                  function(err) {
+                    forget();
+                    throw err;
+                  });
+            },
+            function(err) {
+              forget();
+              throw err && err.code ? err : "Child not found: " + path;
+            });
+        return entry.promise;
       }
 
       // Invalidate cache entries for a specific app name (called on structure changes)
@@ -2951,7 +3189,6 @@ studio.api = (function(internal) {
         Object.keys(memoize).forEach(function(key) {
           if (key === appName || key.startsWith(appName + '.')) {
             delete memoize[key];
-            delete nodes[key];
           }
         });
       };
@@ -2978,6 +3215,9 @@ studio.api = (function(internal) {
       var self = this;
 
       function doFind() {
+        if (system.loginError(appName)) {
+          return Promise.reject(system.loginError(appName));
+        }
         // Reject immediately if the app was previously seen but is now disconnected.
         if (system.wasAppSeen(appName) && !system.isAppAvailable(appName)) {
           return Promise.reject(appName + " is not available");

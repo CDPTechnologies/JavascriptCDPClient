@@ -1,6 +1,6 @@
 {
   "name": "cdp-client",
-  "version": "3.0.3",
+  "version": "3.1.0",
   "description": "A simple Javascript interface for the CDP Studio development platform that allows Javascript applications to interact with",
   "main": "index.js",
   "scripts": {
