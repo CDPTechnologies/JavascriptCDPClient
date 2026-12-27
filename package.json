@@ -33,5 +33,11 @@
   "devDependencies": {
     "jest": "^29.5.0",
     "jest-junit": "^16.0.0"
-  }
+  },
+  "files": [
+    "index.js",
+    "studioapi.proto.js",
+    "logger",
+    "README.rst"
+  ]
 }
