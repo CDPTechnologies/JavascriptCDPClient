@@ -438,6 +438,7 @@ studio.protocol = (function(ProtoBuf) {
     this.onContainer = undefined;
     this.onError = undefined;
     this.onLoginImpossible = undefined; // called with an Error when this page can not log in to the server
+    this.onReady = undefined; // called when the server has let the client in
     var onContainer = function(container, metadata) {(this.onContainer && this.onContainer(container, metadata));}.bind(this);
     var onError = function(){(this.onError && this.onError());}.bind(this);
     var onLoginImpossible = function(error){(this.onLoginImpossible && this.onLoginImpossible(error));}.bind(this);
@@ -450,14 +451,26 @@ studio.protocol = (function(ProtoBuf) {
       processing = true;
       var message = messageQueue.shift();
       handler.handle(message).then(function(newHandler) {
+        var isReady = newHandler.name === "Container" && newHandler !== handler;
         handler = newHandler;
         processing = false;
+        if (isReady && this.onReady)
+          this.onReady();
         processQueue();
-      }).catch(function(err) {
+      }.bind(this)).catch(function(err) {
         console.error("Handler error:", err);
         processing = false;
         processQueue();
       });
+    }.bind(this);
+
+    /** Tells whether the server has let the client in, so that it takes other messages than the login. */
+    this.isReady = function() {
+      return handler.name === "Container";
+    };
+
+    this.isLoginPending = function() {
+      return handler.name === "AuthResponse";
     };
 
     this.handle = function(message){
@@ -755,6 +768,11 @@ studio.internal = (function(proto) {
     /** Tells whether the structure of this node has been read, also while it is being read again. */
     this.wasStructureRead = function() {
       return structureFetched || childMap.size > 0 || hiddenChildren.size > 0;
+    };
+
+    /** Tells whether to read the structure in a new connection, where an earlier request gets no answer any more. */
+    this.isStructureNeeded = function() {
+      return this.wasStructureRead() || givenPromises.size > 0;
     };
 
     /** Reads the structure again as another user logged in: children missing from it are hidden, not removed. */
@@ -1070,8 +1088,11 @@ studio.internal = (function(proto) {
         var entry = {
           resolve: function(v) { if (!settled) { settled = true; clearTimeout(entry.timer); resolve(v); } },
           reject: function(v) { if (!settled) { settled = true; clearTimeout(entry.timer); reject(v); } },
-          timer: setTimeout(function() {
-            if (!settled) {
+          timer: setTimeout(function onTimeout() {
+            var timeLeftMs = app.structureTimeLeftMs();
+            if (!settled && timeLeftMs > 0)
+              entry.timer = setTimeout(onTimeout, timeLeftMs);
+            else if (!settled) {
               settled = true;
               // Remove from givenPromises to prevent double-fire
               var arr = givenPromises.get(apiNode);
@@ -1137,18 +1158,18 @@ studio.internal = (function(proto) {
     /**
      * Sends the value and returns whether the user can write it now: not when the node is read-only or the server
      * waits for a new login. The value is sent even then, as the server decides and can have changed its mind since,
-     * but it is not taken as the last value.
+     * but it is not taken as the last value. Without a connection, or before its login, it is not sent.
      */
     this.async.sendValue = function(value, timestamp) {
       var isReadOnly = !!(lastInfo.flags & proto.InfoFlags.eValueIsReadOnly);
-      var isWritable = !isReadOnly && !app.isLoginPending();
+      var isSent = app.makeSetterRequest(id, lastInfo.valueType, value, timestamp);
+      var isWritable = isSent && !isReadOnly && !app.isLoginPending();
       if (isWritable)
         lastValue = value;
       else if (isReadOnly && infoWarnedAbout !== lastInfo) {
         infoWarnedAbout = lastInfo;
         console.warn(self.path() + " is read-only for this user, so the server ignores values written to it.");
       }
-      app.makeSetterRequest(id, lastInfo.valueType, value, timestamp);
       //when offline must queue or update pending set request and call set callbacks ...???
       return isWritable;
     };
@@ -1430,6 +1451,11 @@ studio.internal = (function(proto) {
               appConnections = appConnections.filter(function(c) { return c.instanceKey !== instanceKey; });
             }
             // Unintentional disconnect — keep AppConnection alive for reconnection
+            else if (con._endLogin())
+              setTimeout(function() {
+                if (!isClosed)
+                  tryConnectPendingSiblings(appConnection);
+              }, INITIAL_RECONNECT_DELAY_MS);
           });
         };
         registerConnection(appConnection, resolve, function(err) {
@@ -1814,7 +1840,7 @@ studio.internal = (function(proto) {
       isPrimaryConnection = false;
     }
 
-    var handler = createHandler();
+    var handler;
     var requests = [];
     var nodeMap = new Map();
     var systemNode = new AppNode(appConnection, proto.SYSTEM_NODE_ID);
@@ -1834,6 +1860,10 @@ studio.internal = (function(proto) {
     var closedIntentionally = false;  // Set by close() to prevent reconnection
     var hasNotifiedDisconnect = false; // Guard for onDisconnected lifecycle callback
     var hasConnectedBefore = false; // Distinguishes initial connect from reconnect
+    var isReconnected = false;
+    var wasReady = false; // whether the server has let the client in, now or in an earlier connection
+    var unansweredQuestions = new Map(); // promises of the listener by its function names, for all reconnects
+    var lastUserAnswerTime = 0;
     const SERVICES_TIMEOUT_MS = (INACTIVITY_RESEND_INTERVAL_S + 30) * 1000;
     var reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     var lastServerMessageTime = 0; // for stall detection
@@ -1842,11 +1872,19 @@ studio.internal = (function(proto) {
     const STALL_TIMEOUT_MS = (typeof process !== 'undefined' && process.env && Number(process.env.CDP_STALL_TIMEOUT_MS))
         || (INACTIVITY_RESEND_INTERVAL_S + 30) * 1000; // must exceed inactivityResendInterval
     nodeMap.set(systemNode.id(), systemNode);
+    createHandler();
 
     function createHandler() {
-      var newHandler = new proto.Handler(socketTransport, notificationListener);
-      newHandler.onContainer = handleIncomingContainer;
-      newHandler.onLoginImpossible = function(error) {
+      var newHandler = new proto.Handler({
+        send: function(message) {
+          if (handler === newHandler && socketTransport) // else the user has answered for an earlier connection
+            socketTransport.send(message);
+        }
+      }, createUserListener());
+      handler = newHandler;
+      handler.onContainer = handleIncomingContainer;
+      handler.onReady = onReady;
+      handler.onLoginImpossible = function(error) {
         console.error(error.message);
         loginError = error;
         systemNode.rejectPending(error);
@@ -1854,8 +1892,50 @@ studio.internal = (function(proto) {
         if (appConnection.onLoginImpossible)
           appConnection.onLoginImpossible(error);
       };
-      return newHandler;
     }
+
+    // Asks the user again only after an answer. The server ends a login that takes long, and the page connects again.
+    function createUserListener() {
+      var listener = {};
+      ['applicationAcceptanceRequested', 'credentialsRequested'].forEach(function(name) {
+        if (!notificationListener || !notificationListener[name])
+          return;
+        listener[name] = function(request) {
+          if (!unansweredQuestions.has(name))
+            unansweredQuestions.set(name, Promise.resolve(notificationListener[name](request)).finally(function() {
+              unansweredQuestions.delete(name);
+              lastUserAnswerTime = lastServerMessageTime = Date.now();
+            }));
+          return unansweredQuestions.get(name);
+        };
+      });
+      return listener;
+    }
+
+    // Fetches everything again after a reconnect. The server takes any message before the login for a failed login.
+    function onReady() {
+      wasReady = true;
+      flushRequests();
+      appConnection.resubscribe(systemNode);
+      // Notify lifecycle callback after structure refetch completes (not on initial connect)
+      if (isReconnected && appConnection.onReconnected) {
+        systemNode.async.onDone(function() {
+          appConnection.onReconnected();
+        }, function(err) {
+          console.error("Structure refetch failed on reconnect:", err);
+        }, systemNode);
+      }
+    }
+
+    function isWaitingForUser() {
+      return !!socketTransport && unansweredQuestions.size > 0;
+    }
+
+    /** Returns how much longer to wait for a structure response that is late, as the user can take any time to log in. */
+    this.structureTimeLeftMs = function() {
+      return isWaitingForUser() ? STRUCTURE_REQUEST_TIMEOUT_MS
+                                : Math.max(0, lastUserAnswerTime + STRUCTURE_REQUEST_TIMEOUT_MS - Date.now());
+    };
 
     this.isLoginImpossible = function() {
       return !!loginError;
@@ -1890,11 +1970,11 @@ studio.internal = (function(proto) {
     }
 
     this.resubscribe = function(item) {
-          if (item.wasStructureRead()) { //we need to refetch this
+          if (item.isStructureNeeded()) { //we need to refetch this
             item.async.fetch();
             item.async.onDone(function(node){
               node.forEachChild(function(child){
-                if (child.wasStructureRead()) {
+                if (child.isStructureNeeded()) {
                   appConnection.resubscribe(child);
                 }
               })
@@ -1940,7 +2020,7 @@ studio.internal = (function(proto) {
         cleanupPrimaryConnectionState();
         console.log(logMessage + " (backoff: " + delay + "ms)");
         socketTransport.reconnect(appUrl, proto.BINARY_TYPE);
-        handler = createHandler();
+        createHandler();
       }, delay);
       // Exponential backoff: double up to 30s max
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
@@ -2133,7 +2213,7 @@ studio.internal = (function(proto) {
       if (stallCheckIntervalId) return;
       lastServerMessageTime = Date.now();
       stallCheckIntervalId = setInterval(function() {
-        if (lastServerMessageTime > 0 && hasAnyActiveSubscriptions() &&
+        if (lastServerMessageTime > 0 && !isWaitingForUser() && hasAnyActiveSubscriptions() &&
             Date.now() - lastServerMessageTime > STALL_TIMEOUT_MS) {
           console.log("Connection stalled: no server messages for " + STALL_TIMEOUT_MS + "ms with active subscriptions, forcing reconnect");
           stopStallDetection();
@@ -2253,7 +2333,7 @@ studio.internal = (function(proto) {
         // Reconnect existing transport with new service instance — preserves nodes and callbacks
         proxyConnection = existingConnection;
         var transport = proxyConnection._getTransport();
-        // Set onopen to trigger handler recreation + resubscribe (the original onopen
+        // Set onopen to trigger handler recreation (the original onopen
         // was overwritten by the first connectViaProxy call's new-connection handler)
         transport.onopen = function() {
           proxyConnection._startStallDetection();
@@ -2308,7 +2388,7 @@ studio.internal = (function(proto) {
             rejectOnce(new Error(event.reason || 'Connection closed'));
           };
         } else {
-          // For reconnection, the AppConnection's onOpen calls resubscribe(systemNode).
+          // For reconnection, the AppConnection's onReady() calls resubscribe(systemNode).
           // We just need to wait for structure to resolve the promise.
           var sys = proxyConnection.root();
           sys.async.onDone(function() {
@@ -2375,15 +2455,7 @@ studio.internal = (function(proto) {
       // Note: For proxy connections, connectViaProxy overwrites transport.onopen
       // and calls _startStallDetection() there instead.
       // Primary handler recreation happens in scheduleReconnect before reconnect().
-      appConnection.resubscribe(systemNode);
-      // Notify lifecycle callback after structure refetch completes (not on initial connect)
-      if (hasConnectedBefore && appConnection.onReconnected) {
-        systemNode.async.onDone(function() {
-          appConnection.onReconnected();
-        }, function(err) {
-          console.error("Structure refetch failed on reconnect:", err);
-        }, systemNode);
-      }
+      isReconnected = hasConnectedBefore;
       hasConnectedBefore = true;
     };
     onClosed = function (event) {
@@ -2459,13 +2531,27 @@ studio.internal = (function(proto) {
       return result;
     }
 
+    function canSend() {
+      return socketTransport.readyState() == WebSocket.OPEN
+        && (handler.isReady() || (!wasReady && !handler.isLoginPending())); // no nodes to send for before that
+    }
+
     function send(message) {
       if (!socketTransport) return;  // Connection was closed
-      if (socketTransport.readyState() == WebSocket.OPEN) {
+      if (canSend())
         socketTransport.send(message);
-      } else {
+      else if (!wasReady) // else onReady() requests everything again, as the nodes can have new ids
         requests.push(message);
-      }
+    }
+
+    /** Sends a change if connected and logged in, and returns whether it did. Later it could be another user's change. */
+    function sendChange(message) {
+      var isSent = !!socketTransport && (!wasReady || canSend());
+      if (isSent)
+        send(message);
+      else
+        console.log("Not connected or not logged in, the change was not sent");
+      return isSent;
     }
 
     function flushRequests() {
@@ -2528,7 +2614,7 @@ studio.internal = (function(proto) {
       request.childTypeName = modelName;
       msg.messageType = proto.ContainerType.eChildAddRequest;
       msg.childAddRequest = [request];
-      send(proto.Container.encode(msg).finish());
+      sendChange(proto.Container.encode(msg).finish());
     }
 
     this.makeChildRemoveRequest = function(id, name){
@@ -2538,7 +2624,7 @@ studio.internal = (function(proto) {
       request.childName = name;
       msg.messageType = proto.ContainerType.eChildRemoveRequest;
       msg.childRemoveRequest = [request];
-      send(proto.Container.encode(msg).finish());
+      sendChange(proto.Container.encode(msg).finish());
     }
 
     this.makeSetterRequest = function(id, type, value, timestamp) {
@@ -2551,7 +2637,7 @@ studio.internal = (function(proto) {
       proto.valueToVariant(request, type, value);
       msg.messageType = proto.ContainerType.eSetterRequest;
       msg.setterRequest = [request];
-      send(proto.Container.encode(msg).finish());
+      return sendChange(proto.Container.encode(msg).finish());
     };
 
     function makeReauthRequest(dict, metadata) {
@@ -2792,10 +2878,17 @@ studio.internal = (function(proto) {
       return socketTransport;
     };
 
-    // Trigger reconnection logic for proxy connections (called by connectViaProxy on reconnect)
+    /** Forgets a login whose connection was closed. Returns whether the user is still about to log in. */
+    this._endLogin = function() {
+      if (!handler.isLoginPending())
+        return false;
+      createHandler();
+      return isWaitingForUser();
+    };
+
+    // Prepares a proxy connection for a new login (called by connectViaProxy on reconnect), see onReady()
     this._triggerReconnect = function() {
-      handler = createHandler();
-      appConnection.resubscribe(systemNode);
+      createHandler();
     };
 
     /**
@@ -3073,8 +3166,8 @@ studio.api = (function(internal) {
      *
      * @param value
      * @param timestamp (NOTE: setting with timestamp not yet supported)
-     * @returns {boolean} false when the server ignores the value, as the node is read-only for the logged in user or
-     *   the session is locked until the user logs in again.
+     * @returns {boolean} false when the value has no effect, as the node is read-only for the logged in user, the
+     *   user has to log in first or there is no connection.
      */
     this.setValue = function(value, timestamp) {
       return node.async.sendValue(value, timestamp);

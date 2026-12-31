@@ -284,12 +284,8 @@ describe('Reconnection - WebSocket Primary Connection', () => {
       expect(instances.length).toBe(2);
       const ws2 = instances[1];
 
-      // Simulate new connection opening - THIS triggers resubscribe()
-      ws2.readyState = 1;
-      if (ws2.onopen) {
-        ws2.onopen({});
-      }
-
+      // Simulate the server letting the client in - THIS triggers resubscribe()
+      ws2.simulateMessage(createHelloMessage({ compatVersion: 4 }));
       await jest.advanceTimersByTimeAsync(10);
 
       // VERIFY: New WebSocket should have received structure request (from resubscribe)
